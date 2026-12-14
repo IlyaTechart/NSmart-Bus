@@ -1,4 +1,5 @@
 # NSmart Bus · Trecker NS
+***Внимание! Используете версию 2.1! Вреся 2.2 плохо сделана, у автора пока нет времени её доработать. В ближайшем будущем обязательно сделаю!
 
 **Novi Sad buses on a map: GPS positions, stop arrivals, and timetables in one Android app.**
 
