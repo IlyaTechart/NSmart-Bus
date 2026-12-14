@@ -49,6 +49,8 @@ secrets.toml
 # Generated artifacts are distributed via GitHub Releases.
 app/build/
 app/native/.gradle/
+app/native/.kotlin/
+app/native/local.properties
 app/native/**/build/
 app/native/app/src/main/assets/
 app/native/app/src/main/jniLibs/

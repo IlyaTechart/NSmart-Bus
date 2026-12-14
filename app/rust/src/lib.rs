@@ -538,14 +538,14 @@ mod native_seed_tests {
     #[test]
     fn loads_bundled_stations_routes_and_roads() {
         let stations: HashMap<String, Station> = serde_json::from_str(include_str!(
-            "../../native/app/src/main/assets/stations.json"
+            "../../native/app/src/main/transitData/stations.json"
         ))
         .unwrap();
         let routes: HashMap<String, Route> =
-            serde_json::from_str(include_str!("../../native/app/src/main/assets/routes.json"))
+            serde_json::from_str(include_str!("../../native/app/src/main/transitData/routes.json"))
                 .unwrap();
         let roads: Value =
-            serde_json::from_str(include_str!("../../native/app/src/main/assets/roads.json"))
+            serde_json::from_str(include_str!("../../native/app/src/main/transitData/roads.json"))
                 .unwrap();
         let network = RoadNetwork::from_json(&roads).unwrap();
         assert!(stations.len() > 100);

@@ -4,18 +4,21 @@ plugins {
 }
 
 android {
-    sourceSets.main.java.srcDir '../../android/src'
+    sourceSets.main.assets.setSrcDirs([file('src/main/transitData')])
+    sourceSets.main.jniLibs.setSrcDirs([])
     namespace 'rs.trecker'
     compileSdk 34
     defaultConfig {
         applicationId 'rs.trecker'
         minSdk 24
         targetSdk 34
-        versionCode 15
-        versionName '2.1'
-        testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
+        versionCode 16
+        versionName '2.2'
+        testInstrumentationRunner 'android.test.InstrumentationTestRunner'
     }
+    sourceSets.androidTest.assets.srcDir '../../tools/fixtures'
     buildTypes {
+        debug { applicationIdSuffix '.debug' }
         release {
             minifyEnabled false
         }
@@ -30,5 +33,6 @@ android {
 }
 
 dependencies {
-    testImplementation 'junit:junit:4.13.2'
+    implementation 'org.maplibre.gl:android-sdk:11.8.0'
+    androidTestCompileOnly files("${android.sdkDirectory}/platforms/android-34/optional/android.test.runner.jar", "${android.sdkDirectory}/platforms/android-34/optional/android.test.base.jar")
 }

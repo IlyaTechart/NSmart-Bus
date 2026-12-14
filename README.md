@@ -21,6 +21,11 @@ Trecker NS helps you see where a bus is, choose a route, and find out when trans
 - Nearby buses appear in clusters. Tap a cluster to zoom in.
 - Tap the map status card to show or hide the position counts.
 - Stop arrivals when you tap a stop circle, plus departure timetables from terminals.
+- A stop list with search by name, code, or line, so arrivals are available without using the map.
+- Offline access to the last correctly saved timetable, with its saved date and a clear warning that it may be outdated.
+- Localized loading, empty, cached, and error states, with retry actions that preserve the conservative request limits.
+- Accessible names and states for controls, 48dp touch targets, non-color status cues, and layouts that support 200% font scaling.
+- Restoration of the selected route, filters, search, timetable, and stop context after interruptions and system recreation.
 - Close the stop panel with its close button or Android Back.
 - Caching of the stop catalog, discovered routes, and timetables.
 
@@ -48,7 +53,7 @@ The timetable shows **departure from the terminal**, not a promised arrival time
 
 Since version 1.9, startup is faster: the first GPS request to a major stop in the visible area is sent before the basemap is initialized, and data is displayed as soon as the response arrives. The app schedules a stale catalog refresh after startup polling begins. Initial stops are selected to cover different local lines. Saved rate limits and error backoff periods are also respected during startup.
 
-Since version 1.8, a shared limit of **20 network requests in any 60 seconds** applies, with at least **3 seconds** between requests and only one request in flight. It is shared by the map, manual refresh, the stop panel, and catalog downloads; moving the map does not reset it. Budget history and backoff periods are saved locally across app restarts.
+Since version 1.8, a shared limit of **20 network requests in any 60 seconds** applies. The current adaptive delay between requests is **10–15 seconds with random jitter**, with only one request in flight. It is shared by the map, manual refresh, the stop panel, and catalog downloads; moving the map does not reset it. Budget history and backoff periods are saved locally across app restarts.
 
 A response for a stop is reused for **30 seconds**. Concurrent requests for it are coalesced, and ETAs are recalculated from the original response’s receipt time. The cache does not make GPS data fresher. In a wide view, polling every stop can take more than a minute; positions are estimated locally between responses.
 
@@ -62,52 +67,53 @@ Road snapping covers Novi Sad and nearby areas. It uses the stop sequence and th
 
 ## Development
 
-Trecker NS 2.1 renders the original HTML/CSS interface with Leaflet and MapLibre GL in Android WebView. Kotlin manages data requests and persistence. Rust parses transit data, calculates vehicle positions and arrivals, processes timetables, routes along roads and limits requests. The Android build connects these screens to Rust through a WebView adapter and JNI.
+Trecker NS 2.2 uses Kotlin, Android Views and MapLibre Native. The Android app handles NSmart polling, cached GSP timetables, road routing and vehicle prediction locally. Open `app/native` in Android Studio to build and run it. The release uses the existing application ID and SharedPreferences so the 2.1 catalogue, routes, request limits, timetable cache, language and category settings carry over.
 
 ```text
 app/
-  native/               Gradle project and Kotlin Android app
-  rust/                 Rust JNI library and host-side tests
-  www/                  shared interface, browser model and reference data
-  tools/                test fixtures and native asset preparation
-  build.ps1             Rust + Kotlin APK build and signing
+  native/               Android Studio project and Gradle 8.9 wrapper
+  native/app/src/main/transitData/   Bundled catalogue, routes, road graph, map style and Manrope
+  native/app/src/androidTest/        Transit regression tests on Android
+  www/                  Browser preview and source data
+  rust/                 Historical 2.1 engine and reference tests
+  tools/                NSmart/GSP fixtures and data preparation
+  build.ps1             Windows release packaging and certificate verification
 ```
 
-The bundled station catalogue, learned routes and road graph are generated from `www/data` by `tools/prepare-native.cjs`. They are build artifacts and are not duplicated in Git under `native/app/src/main/assets`.
+### Spec Kit workflow
 
-### Checks
-
-Rust tests use saved NSmart/GSP responses and require no network access:
-
-```sh
-node app/tools/prepare-native.cjs
-cargo test --locked --manifest-path app/rust/Cargo.toml
-```
-
-The tests cover response parsing, real route projection, repeated GPS observations, timetable parsing, Serbian holidays, rolling request limits, backoff and loading the bundled station/route/road data. The legacy web implementation can still be checked with `npm test` and `npm run test:ui` from `app`.
-
-### Building the APK on Windows
-
-Required tools: JDK 17, Node.js 18+, Rust with `aarch64-linux-android`, `armv7-linux-androideabi` and `x86_64-linux-android` targets, `cargo-ndk`, Gradle 8.9, Android SDK 34/build-tools 34 and NDK 27.2.12479018.
-
-Expected tool directory structure:
+The repository includes [Spec Kit](https://github.com/github/spec-kit) templates in `.specify/` and Kimi Code skills in `.kimi-code/skills/`. Start Kimi Code at the repository root, then establish the project principles once and create a specification for each new feature:
 
 ```text
-trecker-tools/
-  jdk/bin/java.exe
-  node/node.exe
-  gradle-8.9/bin/gradle.bat
-  sdk/platforms/android-34/android.jar
-  sdk/build-tools/34.0.0/
-  sdk/ndk/27.2.12479018/
+/skill:speckit-constitution
+/skill:speckit-specify Describe the feature and its compatibility requirements
+/skill:speckit-plan
+/skill:speckit-tasks
+/skill:speckit-implement
+/skill:speckit-converge
 ```
 
+Review each generated artifact before continuing. Use `/skill:speckit-clarify` before planning when requirements are unclear, and `/skill:speckit-analyze` after task generation to check consistency. The Specify CLI requires Python 3.11+ and can be installed with `uv tool install specify-cli`; run `specify check` to verify the setup.
+
+### Build and test
+
+With JDK 17 and Android SDK 34 installed, run the following from `app/native`. The instrumentation tests run on a connected device or emulator and use the saved NSmart and GSP fixtures.
+
 ```powershell
-$env:TRECKER_TOOLS = 'C:\path\to\trecker-tools'
+.\gradlew.bat assembleDebug
+.\gradlew.bat lintDebug
+.\gradlew.bat connectedDebugAndroidTest
+```
+
+When updating the reference data under `app/www/data`, regenerate the checked-in Android JSON files with `node app/tools/prepare-native.cjs`. The Android build consumes these assets directly.
+
+For a signed release on Windows, set `TRECKER_TOOLS` to the directory containing `jdk`, `sdk` (with build-tools 34.0.0) and `gradle-8.9`. An existing Gradle installation can also be supplied through `GRADLE_HOME`.
+
+```powershell
 powershell -ExecutionPolicy Bypass -File app/build.ps1
 ```
 
-The script prepares bundled data, compiles Rust for ARM64, ARMv7 and x86_64, packages the WebView interface with Gradle, aligns and signs the APK. The result is `Trecker.apk` in the project root. `GRADLE_HOME` can override the Gradle location.
+The script builds, aligns and signs the release, verifies its certificate and copies `Trecker.apk` to the repository root.
 
 The `app/android/trecker.keystore` signing key is not stored in the repository. The script checks the release certificate before copying the APK. To use the release key stored elsewhere, set `TRECKER_KEYSTORE` to its path before running the script. An APK signed with a different key cannot be installed over the release version as an update.
 
