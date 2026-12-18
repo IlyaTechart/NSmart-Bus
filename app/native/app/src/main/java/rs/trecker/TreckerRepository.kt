@@ -3,37 +3,28 @@ package rs.trecker
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import org.json.JSONArray
+import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
-import org.json.JSONArray
-import org.json.JSONObject
 
-data class StopResult(
-    val raw: String,
-    val receivedAt: Long,
-    val error: String = "",
-    val fromNetwork: Boolean = false,
-    val cached: Boolean = false,
-    val errorKind: AppErrorKind? = null,
-)
+data class StopResult(val raw: String, val receivedAt: Long, val error: String = "", val fromNetwork: Boolean = false, val cached: Boolean = false)
 
 class TreckerRepository(context: Context) {
     private val app = context.applicationContext
     private val prefs = app.getSharedPreferences("trecker_native", Context.MODE_PRIVATE)
     private val main = Handler(Looper.getMainLooper())
     private val nsmartExecutor = Executors.newSingleThreadExecutor()
-    private val mapExecutor = Executors.newSingleThreadExecutor()
-    private val scheduleExecutor = Executors.newFixedThreadPool(2)
+    private val scheduleExecutor = Executors.newSingleThreadExecutor()
     private val closed = AtomicBoolean(false)
     private val cache = mutableMapOf<String, StopResult>()
     private val polledAt = mutableMapOf<String, Long>()
-    private lateinit var engine: TransitEngine
-    @Volatile private var engineReady = false
-    private val gate = RequestGate(prefs.getString("gate", null))
+    private var engine: Long = 0
+    private val gate = RustCore.nativeGateCreate()
     private var queue = mutableListOf<String>()
     private var cycleStarted = 0L
     private var pollPosted = false
@@ -41,90 +32,55 @@ class TreckerRepository(context: Context) {
     private var stationsAt = prefs.getLong("stations_at", 0)
     @Volatile private var scheduleIndex: JSONObject? = null
     private var scheduleLoading = false
-    private val tableOperations = OperationRegistry<TimetableKey, ContentState<SavedTimetable>>()
-    private val timetableKeys = mutableMapOf<String, List<String>>()
-    private val arrivalsInFlight = mutableSetOf<String>()
 
-    var stations: Map<String, Station> = emptyMap()
-        private set
-
-    var focus: String? = null
-        private set
-
+    private var hasStations = false
+    @Volatile var scheduleError = ""; private set
+    var focus: String? = null; private set
     var city = prefs.getBoolean("city", true)
     var suburban = prefs.getBoolean("suburban", true)
     @Volatile var active = false
-    @Volatile
-    var scheduleError = ""
-        private set
-
-    var lastOkAt = 0L
-    var lastError = ""
-    @Volatile var lastErrorKind: AppErrorKind? = null
+    @Volatile var lastOkAt = 0L
+    @Volatile var lastError = ""
     var viewport: JSONArray = JSONArray()
-    var onUpdate: () -> Unit = {}
+    var onUpdate: (String) -> Unit = {}
 
     init {
-        I18n.english = prefs.getString("language", "ru") == "en"
         val savedStations = prefs.getString("stations", null)
         val stationJson = savedStations ?: readAsset("stations.json")
-        stations = parseStations(JSONObject(stationJson))
+        hasStations = stationJson != "{}"
         val routes = prefs.getString("routes", null) ?: readAsset("routes.json")
-        prefs.getString("schedule_index", null)?.let { scheduleIndex = JSONObject(it) }
-        for (rv in listOf("rvg", "rvp")) for (dan in listOf("R", "S", "N", "P")) reindexTimetable(rv, dan)
-        scheduleExecutor.execute {
-            engine =
-                TransitEngine(
-                    JSONObject(stationJson),
-                    JSONObject(routes),
-                    RoadNetwork(JSONObject(readAsset("roads.json"))),
-                    ::currentDayType,
-                )
-            restoreTimetables()
-            engineReady = true
-            main.post {
-                if (!closed.get()) {
-                    if (active) pollNext()
-                    onUpdate()
-                }
-            }
+        val roads = readAsset("roads.json")
+        engine = try {
+            RustCore.nativeCreate(stationJson, routes, roads)
+        } catch (error: RuntimeException) {
+            // A catalogue written by an older engine can have incompatible field types.
+            if (savedStations == null && !prefs.contains("routes")) throw error
+            stationsAt = 0
+            RustCore.nativeCreate(readAsset("stations.json"), readAsset("routes.json"), roads)
         }
+        prefs.getString("gate", null)?.let { RustCore.nativeGateRestore(gate, it) }
+        prefs.getString("schedule_index", null)?.let { scheduleIndex = JSONObject(it) }
+        restoreTimetables()
     }
 
-    private fun readAsset(name: String): String =
-        app.assets.open(name).bufferedReader().use { it.readText() }
-
+    private fun readAsset(name: String): String = app.assets.open(name).bufferedReader().use { it.readText() }
     private fun now(): Long = System.currentTimeMillis()
-
-    private fun saveGate() = prefs.edit().putString("gate", gate.save()).apply()
-
-    private fun notifyUpdate() = main.post { if (!closed.get()) onUpdate() }
+    private fun saveGate() = prefs.edit().putString("gate", RustCore.nativeGateState(gate)).apply()
+    private fun notifyUpdate() = main.post { if (!closed.get()) onUpdate("poll") }
 
     fun setLanguage(english: Boolean) {
-        I18n.english = english
         prefs.edit().putString("language", if (english) "en" else "ru").apply()
     }
-
     fun setCategories(city: Boolean, suburban: Boolean) {
-        this.city = city
-        this.suburban = suburban
-        prefs.edit().putBoolean("city", city).putBoolean("suburban", suburban).apply()
-        queue.clear()
-        cycleStarted = 0
-        notifyUpdate()
+        this.city = city; this.suburban = suburban
+        prefs.edit().putBoolean("city", city).putBoolean("suburban", suburban).apply(); queue.clear(); cycleStarted = 0; notifyUpdate()
     }
-
-    fun setFocus(base: String?) {
-        focus = base
-        queue.clear()
-        cycleStarted = 0
-        notifyUpdate()
-    }
+    fun setFocus(base: String?) { focus = base; queue.clear(); notifyUpdate() }
 
     fun start() {
         if (closed.get() || active) return
         active = true
-        if (stations.isEmpty()) refreshStations()
+        if (!hasStations) refreshStations()
         else if (now() - stationsAt > 14 * 86_400_000L) main.postDelayed(refreshTask, 12_000)
         pollNext()
         scheduleExecutor.execute { loadScheduleBackground() }
@@ -132,316 +88,189 @@ class TreckerRepository(context: Context) {
 
     private val refreshTask = Runnable { if (active && !closed.get()) refreshStations() }
 
-    fun stop() {
-        active = false
-        main.removeCallbacks(refreshTask)
-        main.removeCallbacks(pollTask)
-        pollPosted = false
-    }
+    fun stop() { active = false; main.removeCallbacks(refreshTask); main.removeCallbacks(pollTask); pollPosted = false }
 
     fun close() {
         if (!closed.compareAndSet(false, true)) return
-        stop()
-        saveRoutes()
-        nsmartExecutor.shutdownNow()
-        scheduleExecutor.shutdownNow()
-        mapExecutor.shutdownNow()
+        stop(); saveRoutes(); nsmartExecutor.shutdownNow(); scheduleExecutor.shutdownNow()
+        Thread {
+            for (executor in listOf(nsmartExecutor, scheduleExecutor)) {
+                while (!executor.awaitTermination(1, java.util.concurrent.TimeUnit.MINUTES)) continue
+            }
+            RustCore.nativeDestroy(engine)
+            RustCore.nativeGateDestroy(gate)
+        }.start()
     }
 
-    private val pollTask =
-        object : Runnable {
-            override fun run() {
-                pollPosted = false
-                pollNext()
-            }
-        }
-
+    private val pollTask = object : Runnable {
+        override fun run() { pollPosted = false; pollNext() }
+    }
     private fun schedulePoll(delay: Long) {
         if (!active || pollPosted || closed.get()) return
-        pollPosted = true
-        main.postDelayed(pollTask, delay)
+        pollPosted = true; main.postDelayed(pollTask, delay)
+    }
+
+    // Keep the executor free for a stop opened by the user during the polling interval.
+    // nativeGateBegin still enforces all limits at the actual start of each request.
+    private fun pollDelay(): Long {
+        val state = JSONObject(gateState())
+        val starts = state.optJSONArray("starts")
+        val last = starts?.optLong(starts.length() - 1) ?: 0L
+        return maxOf(state.optLong("blocked_until"), last + state.optLong("spacing_ms")) - now()
     }
 
     private fun pollNext() {
         if (!active || closed.get() || pollInFlight) return
-        if (!engineReady) {
-            schedulePoll(100)
-            return
-        }
+        val wait = pollDelay()
+        if (wait > 0) { schedulePoll(wait); return }
         if (queue.isEmpty()) {
-            if (cycleStarted > 0 && now() - cycleStarted < 40_000) {
-                schedulePoll(750)
-                return
-            }
-            queue = engine.plan(focus, city, suburban, viewport, polledAt).toMutableList()
-            cycleStarted = now()
-            saveRoutes()
-            if (queue.isEmpty()) {
-                schedulePoll(3_000)
-                return
-            }
+            if (cycleStarted > 0 && now() - cycleStarted < 40_000) { schedulePoll(750); return }
+            queue = RustCore.nativePollPlan(engine, focus.orEmpty(), city, suburban, viewport.toString(), JSONObject(polledAt as Map<*, *>).toString(), now())
+                .let(::JSONArray).stringList().toMutableList()
+            cycleStarted = now(); saveRoutes()
+            if (queue.isEmpty()) { schedulePoll(3_000); return }
         }
-        val uid = queue.removeAt(0)
-        polledAt[uid] = now()
+        val uid = queue.removeAt(0); polledAt[uid] = now()
         pollInFlight = true
         fetchStop(uid) { result ->
             pollInFlight = false
-            if (result.fromNetwork) {
-                if (result.error.isEmpty()) {
-                    lastOkAt = maxOf(lastOkAt, result.receivedAt)
-                    lastError = ""
-                    lastErrorKind = null
-                } else {
-                    lastError = result.error
-                    lastErrorKind = result.errorKind
-                }
-                notifyUpdate()
-            }
-            schedulePoll(if (result.fromNetwork) 0 else 250)
+            schedulePoll(maxOf(pollDelay(), if (result.fromNetwork) 0L else 250L))
         }
     }
 
     fun fetchStop(uid: String, force: Boolean = false, callback: (StopResult) -> Unit) {
         nsmartExecutor.execute {
-            if (!engineReady) {
-                main.post { if (!closed.get()) callback(StopResult("", now(), "pending")) }
-                return@execute
-            }
             val cached = cache[uid]
             if (!force && cached != null && now() - cached.receivedAt < 30_000) {
-                main.post {
-                    if (!closed.get()) callback(cached.copy(cached = true, fromNetwork = false))
-                }
-                return@execute
+                main.post { if (!closed.get()) callback(cached.copy(cached = true, fromNetwork = false)) }; return@execute
             }
             while (active && !closed.get()) {
-                val delay = gate.waitMs(now())
-                if (delay == 0L) break
-                try {
-                    Thread.sleep(delay.coerceIn(100, 1_000))
-                } catch (_: InterruptedException) {
+                val decision = JSONObject(RustCore.nativeGateBegin(gate, now()))
+                if (decision.optBoolean("allowed")) break
+                val blocked = JSONObject(gateState()).optLong("blocked_until")
+                if (blocked > now()) {
+                    main.post { if (!closed.get()) callback(StopResult("", now(), "paused")) }
                     return@execute
                 }
+                try { Thread.sleep(decision.optLong("waitMs").coerceIn(100, 1_000)) } catch (_: InterruptedException) { return@execute }
             }
             if (!active || closed.get()) {
-                main.post {
-                    if (!closed.get())
-                        callback(
-                            StopResult("", now(), "paused", errorKind = AppErrorKind.RATE_LIMITED)
-                        )
-                }
-                return@execute
+                main.post { if (!closed.get()) callback(StopResult("", now(), "paused")) }; return@execute
             }
             saveGate()
-            val result =
-                try {
-                    val body =
-                        "station_uid=${Network.encode(uid)}&ibfm=TS001831&direction=2&company_info_id=216&radius="
-                    val response =
-                        Network.request(
-                            "POST",
-                            "https://online.nsmart.rs/sr/najava-dolaska/",
-                            body,
-                            mapOf(
-                                "X-Requested-With" to "XMLHttpRequest",
-                                "Content-Type" to "application/x-www-form-urlencoded; charset=UTF-8",
-                            ),
-                            15_000,
-                        )
-                    if (response.status != 200) {
-                        gate.failure(now(), response.status, response.retryAfter)
-                        val kind =
-                            if (response.status == 403 || response.status == 429)
-                                AppErrorKind.RATE_LIMITED
-                            else AppErrorKind.SOURCE_UNAVAILABLE
-                        StopResult("", now(), "nsmart HTTP ${response.status}", true, false, kind)
+            val result = try {
+                val body = "station_uid=${Network.encode(uid)}&ibfm=TS001831&direction=2&company_info_id=216&radius="
+                val response = Network.request("POST", "https://online.nsmart.rs/sr/najava-dolaska/", body,
+                    mapOf("X-Requested-With" to "XMLHttpRequest", "Content-Type" to "application/x-www-form-urlencoded; charset=UTF-8"), 15_000)
+                if (response.status != 200) {
+                    RustCore.nativeGateFailure(gate, now(), response.status.toLong(), response.retryAfter ?: -1)
+                    StopResult("", now(), "nsmart HTTP ${response.status}", true)
+                } else {
+                    RustCore.nativeObserve(engine, response.text, now())
+                    val rawObject = JSONArray(response.text)
+                    if (rawObject.length() == 0 || rawObject.opt(0) == false) {
+                        RustCore.nativeGateFailure(gate, now(), 0, -1)
+                        StopResult(response.text, now(), "invalid response", true)
                     } else {
-                        val received = now()
-                        engine.observe(response.text, received)
-                        gate.success()
-                        StopResult(response.text, received, fromNetwork = true)
+                        RustCore.nativeGateSuccess(gate)
+                        StopResult(response.text, now(), fromNetwork = true)
                     }
-                } catch (error: Exception) {
-                    gate.failure(now(), 0, null)
-                    StopResult("", now(), error.message ?: error.toString(), true, false, errorKind(error))
                 }
+            } catch (error: Exception) {
+                RustCore.nativeGateFailure(gate, now(), 0, -1)
+                StopResult("", now(), error.message ?: error.toString(), true)
+            }
             saveGate()
             if (result.error.isEmpty()) {
-                cache.remove(uid)
-                cache[uid] = result
+                cache.remove(uid); cache[uid] = result
                 if (cache.size > 128) cache.remove(cache.keys.first())
             }
-            main.post { if (!closed.get()) callback(result) }
+            main.post {
+                if (!closed.get()) {
+                    if (result.error.isEmpty()) lastOkAt = maxOf(lastOkAt, result.receivedAt)
+                    lastError = result.error
+                    notifyUpdate()
+                    callback(result)
+                }
+            }
         }
     }
 
     private fun refreshStations() {
         nsmartExecutor.execute {
-            if (!engineReady) {
-                main.postDelayed(refreshTask, 100)
-                return@execute
-            }
             try {
-                while (active && !closed.get()) {
-                    val delay = gate.waitMs(now())
-                    if (delay == 0L) break
-                    Thread.sleep(delay.coerceIn(100, 1_000))
-                }
                 if (!active || closed.get()) return@execute
+                val decision = JSONObject(RustCore.nativeGateBegin(gate, now()))
+                if (!decision.optBoolean("allowed")) {
+                    main.postDelayed(refreshTask, decision.optLong("waitMs").coerceAtLeast(100))
+                    return@execute
+                }
                 saveGate()
-                val response =
-                    Network.request(
-                        "POST",
-                        "https://online.nsmart.rs/sr/AnnouncementForStation/getAllStations",
-                        "",
-                        timeout = 60_000,
-                    )
+                val response = Network.request("POST", "https://online.nsmart.rs/sr/AnnouncementForStation/getAllStations", "", timeout = 60_000)
                 if (response.status == 200) {
-                    val compact = compactCatalog(response.text).toString()
-                    engine.setStations(JSONObject(compact))
-                    gate.success()
-                    val updated = parseStations(JSONObject(compact))
+                    val compact = RustCore.nativeParseStations(response.text)
+                    RustCore.nativeSetStations(engine, compact); RustCore.nativeGateSuccess(gate)
                     val receivedAt = now()
-                    prefs
-                        .edit()
-                        .putString("stations", compact)
-                        .putLong("stations_at", receivedAt)
-                        .apply()
+                    prefs.edit().putString("stations", compact).putLong("stations_at", receivedAt).apply()
                     main.post {
                         if (!closed.get()) {
-                            stations = updated
+                            hasStations = true
                             stationsAt = receivedAt
                             queue.clear()
-                            onUpdate()
+                            onUpdate("stations")
                         }
                     }
                 } else {
-                    gate.failure(now(), response.status, response.retryAfter)
+                    RustCore.nativeGateFailure(gate, now(), response.status.toLong(), response.retryAfter ?: -1)
                     lastError = "nsmart HTTP ${response.status}"
-                    lastErrorKind =
-                        if (response.status == 403 || response.status == 429)
-                            AppErrorKind.RATE_LIMITED
-                        else AppErrorKind.SOURCE_UNAVAILABLE
                 }
                 saveGate()
             } catch (error: Exception) {
-                gate.failure(now(), 0, null)
-                saveGate()
-                lastError = error.message.orEmpty()
-                lastErrorKind = errorKind(error)
-                notifyUpdate()
+                RustCore.nativeGateFailure(gate, now(), 0, -1); saveGate()
+                lastError = error.message.orEmpty(); notifyUpdate()
             }
         }
     }
 
-    fun backoffMs() = (gate.blockedUntil() - now()).coerceAtLeast(0)
-
-    fun loadFrame(selected: BusItem?, callback: (List<BusItem>, List<RouteData>) -> Unit) {
-        val base = focus
-        val urban = city
-        val sub = suburban
-        mapExecutor.execute {
-            if (!engineReady) {
-                main.post { if (!closed.get()) callback(emptyList(), emptyList()) }
-                return@execute
-            }
-            val items = engine.snapshot(now(), base, urban, sub)
-            val routes =
-                when {
-                    selected == null -> base?.let(engine::routesOf).orEmpty()
-                    selected.routeKey.isNotEmpty() -> listOfNotNull(engine.route(selected.routeKey))
-                    else ->
-                        listOfNotNull(
-                            engine.routesOf(selected.base).singleOrNull {
-                                it.line == selected.line && it.dir == selected.dir
-                            }
-                        )
-                }
-            main.post { if (!closed.get()) callback(items, routes) }
-        }
-    }
-
-    fun lines(): JSONArray = if (engineReady) engine.lines() else JSONArray()
-
-    fun lineName(base: String): String = if (engineReady) engine.lineName(base) else ""
+    fun snapshot(base: String, city: Boolean, suburban: Boolean) =
+        RustCore.nativeSnapshot(engine, now(), base, city, suburban)
+    fun catalog() = RustCore.nativeCatalog(engine)
+    fun routes() = RustCore.nativeExportRoutes(engine)
+    fun geometry(key: String) = RustCore.nativeRoute(engine, key)
+    fun gateState() = RustCore.nativeGateState(gate)
 
     fun saveRoutes() {
-        if (engineReady) prefs.edit().putString("routes", engine.exportRoutes()).apply()
+        if (engine != 0L) prefs.edit().putString("routes", RustCore.nativeExportRoutes(engine)).apply()
     }
 
     fun arrivals(uid: String, callback: (JSONObject) -> Unit) {
-        if (engineReady) {
-            mapExecutor.execute {
-                val local =
-                    try {
-                        engine.arrivals("""[{"just_coordinates":"1"}]""", uid, now(), now())
-                            .put("pending", true)
-                            .put("local", true)
-                    } catch (_: Exception) {
-                        null
-                    }
-                if (local != null) main.post { if (!closed.get()) callback(local) }
-            }
-        }
-        val shouldStart = synchronized(arrivalsInFlight) { arrivalsInFlight.add(uid) }
-        if (!shouldStart) return
         fetchStop(uid) { result ->
-            fun finish(payload: JSONObject) {
-                synchronized(arrivalsInFlight) { arrivalsInFlight.remove(uid) }
-                callback(payload)
-            }
-            if (result.error == "pending") {
-                finish(JSONObject().put("pending", true).put("list", JSONArray()))
-            } else if (result.error.isNotEmpty()) {
-                finish(
-                    JSONObject()
-                        .put("error", result.error)
-                        .put("errorKind", result.errorKind?.name)
-                        .put("list", JSONArray())
-                        .put("at", now())
-                        .put("dataAt", result.receivedAt)
-                )
+            if (result.error.isNotEmpty()) {
+                val blocked = JSONObject(gateState()).optLong("blocked_until")
+                val error = JSONObject().put("message", result.error)
+                if (blocked > now()) error.put("retryAt", blocked)
+                callback(JSONObject().put("error", error).put("list", JSONArray()).put("at", now()).put("dataAt", result.receivedAt))
             } else {
-                mapExecutor.execute {
-                    val arrivals =
-                        try {
-                            engine.arrivals(result.raw, uid, now(), result.receivedAt)
-                        } catch (error: Exception) {
-                            JSONObject()
-                                .put("error", error.message)
-                                .put("errorKind", AppErrorKind.INVALID_DATA.name)
-                                .put("list", JSONArray())
-                        }
-                    synchronized(arrivalsInFlight) { arrivalsInFlight.remove(uid) }
-                    main.post { if (!closed.get()) callback(arrivals) }
-                }
+                try { callback(JSONObject(RustCore.nativeArrivals(engine, result.raw, uid, now(), result.receivedAt))) }
+                catch (error: Exception) { callback(JSONObject().put("error", error.message).put("list", JSONArray())) }
             }
         }
     }
 
-    private fun belgradeDay(timestamp: Long = now()): String =
-        SimpleDateFormat("yyyy-MM-dd", Locale.US)
-            .apply { timeZone = TimeZone.getTimeZone("Europe/Belgrade") }
-            .format(Date(timestamp))
+    private fun belgradeDay(timestamp: Long = now()): String = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply {
+        timeZone = TimeZone.getTimeZone("Europe/Belgrade")
+    }.format(Date(timestamp))
 
-    @Synchronized
     private fun loadIndexBackground(force: Boolean = false): JSONObject {
         val today = belgradeDay()
         val existing = scheduleIndex
         if (!force && existing != null && existing.optString("day") == today) return existing
         return try {
-            val html =
-                Network.request(
-                    "GET",
-                    "https://gspns.rs/red-voznje/gradski?selected_lang=lat",
-                    timeout = 25_000,
-                )
+            val html = Network.request("GET", "https://gspns.rs/red-voznje/gradski?selected_lang=lat", timeout = 25_000)
             require(html.status == 200) { "gspns HTTP ${html.status}" }
-            val index = Schedule.index(html.text)
-            index.put("day", today).put("at", now())
-            scheduleIndex = index
-            prefs.edit().putString("schedule_index", index.toString()).apply()
-            index
+            val index = RustCore.nativeParseIndex(html.text).let(::JSONObject)
+            index.put("day", today).put("at", now()); scheduleIndex = index
+            prefs.edit().putString("schedule_index", index.toString()).apply(); index
         } catch (error: Exception) {
             if (existing != null) existing else throw error
         }
@@ -453,120 +282,53 @@ class TreckerRepository(context: Context) {
             val dayType = index.optString("dayType")
             if (dayType in setOf("R", "S", "N", "P")) return dayType
         }
-        return Schedule.dayType(timestamp)
+        return RustCore.nativeDayType(timestamp)
     }
 
     private fun vaziod(index: JSONObject): String {
-        val dates = index.optJSONArray("vaziod") ?: JSONArray()
-        val today = belgradeDay()
-        val values = dates.stringList().sorted()
-        return values.lastOrNull { it <= today } ?: values.firstOrNull() ?: today
+        val dates = index.optJSONArray("vaziod") ?: JSONArray(); val today = belgradeDay()
+        val values = dates.stringList().sorted(); return values.lastOrNull { it <= today } ?: values.firstOrNull() ?: today
     }
 
-    private fun reindexTimetable(rv: String, dan: String) {
-        timetableKeys["$rv|$dan"] =
-            prefs.all.keys
-                .filter { it.startsWith("tt2|") && it.endsWith("|$rv|$dan") }
-                .sortedDescending()
-    }
-
-    fun cachedTable(rv: String, dan: String): SavedTimetable? {
-        TimetableKey(rv, dan)
-        val keys = timetableKeys["$rv|$dan"].orEmpty()
-        for (key in keys) {
-            try {
-                return SavedTimetable.fromJson(JSONObject(prefs.getString(key, null) ?: continue))
-            } catch (_: Exception) {}
-        }
-        return null
-    }
-
-    fun ensureTable(
-        rv: String,
-        dan: String,
-        force: Boolean = false,
-        callback: (ContentState<SavedTimetable>) -> Unit,
-    ) {
-        val cached = cachedTable(rv, dan)
-        if (cached != null && !force && now() - cached.fetched < 7 * 86_400_000L) {
-            if (engineReady) engine.table(cached.toJson())
-            callbackOnMain(
-                callback,
-                ContentState.Cached(cached, cached.fetched, cached.vaziod, false, null),
-            )
-            return
-        }
-        if (cached != null) {
-            callbackOnMain(
-                callback,
-                ContentState.Cached(cached, cached.fetched, cached.vaziod, true, null),
-            )
-        } else callbackOnMain(callback, ContentState.Loading(null, now()))
-        val operationKey = TimetableKey(rv, dan)
-        if (!tableOperations.subscribe(operationKey, callback)) return
+    fun ensureTable(rv: String, dan: String, force: Boolean = false, callback: (Result<JSONObject>) -> Unit) {
         scheduleExecutor.execute {
-            val result =
-                try {
-                    val table = ensureTableBackground(rv, dan, force)
-                    ContentState.Fresh(table, now(), DataOrigin.GSP)
-                } catch (error: Exception) {
-                    val kind = errorKind(error)
-                    val latest = cachedTable(rv, dan)
-                    if (latest != null)
-                        ContentState.Cached(latest, latest.fetched, latest.vaziod, false, kind)
-                    else ContentState.Unavailable(kind, true, backoffMs().takeIf { it > 0 })
-                }
-            tableOperations.complete(operationKey).forEach { listener ->
-                callbackOnMain(listener, result)
+            try { callbackOnMain(callback, Result.success(ensureTableBackground(rv, dan, force))) }
+            catch (error: Exception) {
+                val saved = savedTable(rv, dan)
+                if (saved != null) callbackOnMain(callback, Result.success(saved.put("stale", true)))
+                else callbackOnMain(callback, Result.failure(error))
             }
         }
     }
-
-    private fun callbackOnMain(
-        callback: (ContentState<SavedTimetable>) -> Unit,
-        result: ContentState<SavedTimetable>,
-    ) = main.post { if (!closed.get()) callback(result) }
-
-    private fun errorKind(error: Exception): AppErrorKind {
-        val text = error.message.orEmpty()
-        return when {
-            text.contains("HTTP 403") || text.contains("HTTP 429") -> AppErrorKind.RATE_LIMITED
-            error is org.json.JSONException ||
-                text.contains("missing", true) ||
-                text.contains("parsable", true) ||
-                text.contains("Invalid", true) -> AppErrorKind.INVALID_DATA
-            error is java.io.IOException -> AppErrorKind.OFFLINE
-            else -> AppErrorKind.SOURCE_UNAVAILABLE
-        }
+    private fun callbackOnMain(callback: (Result<JSONObject>) -> Unit, result: Result<JSONObject>) = main.post {
+        if (!closed.get()) callback(result)
     }
 
-    private fun ensureTableBackground(rv: String, dan: String, force: Boolean): SavedTimetable {
-        TimetableKey(rv, dan, force)
-        val index = loadIndexBackground()
-        val date = vaziod(index)
-        val key = "tt2|$date|$rv|$dan"
+    private fun ensureTableBackground(rv: String, dan: String, force: Boolean): JSONObject {
+        val index = loadIndexBackground(); val date = vaziod(index); val key = "tt2|$date|$rv|$dan"
+        val cached = prefs.getString(key, null)?.let { runCatching { JSONObject(it) }.getOrNull() }
+        if (!force && cached != null && (cached.optJSONObject("lines")?.length() ?: 0) > 0 &&
+            cached.optJSONArray("options") != null && now() - cached.optLong("fetched") < 7 * 86_400_000L) {
+            RustCore.nativeSetTimetable(engine, cached.toString())
+            if (index.optString("day") != belgradeDay()) cached.put("stale", true)
+            return cached
+        }
         Thread.sleep(1_000)
-        val optionsUrl =
-            "https://gspns.rs/red-voznje/lista-linija?" +
-                Network.query(mapOf("rv" to rv, "vaziod" to date, "dan" to dan))
+        val optionsUrl = "https://gspns.rs/red-voznje/lista-linija?" + Network.query(mapOf("rv" to rv, "vaziod" to date, "dan" to dan))
         val optionsResponse = Network.request("GET", optionsUrl, timeout = 25_000)
         require(optionsResponse.status == 200) { "gspns HTTP ${optionsResponse.status}" }
-        val options = Schedule.options(optionsResponse.text)
+        val options = JSONArray(RustCore.nativeParseOptions(optionsResponse.text))
+        require(options.length() > 0) { "Missing GSP routes" }
         Thread.sleep(1_000)
         val values = List(options.length()) { options.getJSONObject(it).getString("value") }
-        val tableUrl =
-            "https://gspns.rs/red-voznje/ispis-polazaka?" +
-                Network.query(
-                    mapOf("rv" to rv, "vaziod" to date, "dan" to dan, "linija[]" to values)
-                )
+        val tableUrl = "https://gspns.rs/red-voznje/ispis-polazaka?" + Network.query(mapOf("rv" to rv, "vaziod" to date, "dan" to dan, "linija[]" to values))
         val tableResponse = Network.request("GET", tableUrl, timeout = 25_000)
         require(tableResponse.status == 200) { "gspns HTTP ${tableResponse.status}" }
-        val lines = Schedule.tables(tableResponse.text)
-        require(lines.length() > 0) { "GSP: no parsable timetable lines" }
-        val table = SavedTimetable(key, rv, dan, date, now(), options, lines)
-        prefs.edit().putString(key, table.toJson().toString()).apply()
-        reindexTimetable(rv, dan)
-        engine.table(table.toJson())
+        val table = JSONObject().put("key", key).put("rv", rv).put("dan", dan).put("vaziod", date).put("fetched", now())
+            .put("options", options).put("lines", JSONObject(RustCore.nativeParseTimetables(tableResponse.text)))
+        require(table.getJSONObject("lines").length() > 0) { "Missing GSP departures" }
+        RustCore.nativeSetTimetable(engine, table.toString())
+        prefs.edit().putString(key, table.toString()).apply()
         return table
     }
 
@@ -581,36 +343,23 @@ class TreckerRepository(context: Context) {
                 calendar.add(java.util.Calendar.DATE, -1)
                 days += currentDayType(calendar.timeInMillis)
             }
-            for (dan in days) for (rv in listOf("rvg", "rvp")) {
-                scheduleExecutor.execute {
-                    try {
-                        ensureTableBackground(rv, dan, false)
-                        scheduleError = ""
-                    } catch (error: Exception) {
-                        scheduleError = error.message.orEmpty()
-                    } finally {
-                        notifyUpdate()
-                    }
-                }
-            }
-        } catch (error: Exception) {
-            scheduleError = error.message.orEmpty()
-            notifyUpdate()
-        } finally {
-            scheduleLoading = false
-        }
+            for (dan in days) for (rv in listOf("rvg", "rvp")) ensureTableBackground(rv, dan, false)
+            scheduleError = ""
+        } catch (error: Exception) { scheduleError = error.message.orEmpty() }
+        finally { scheduleLoading = false; main.post { if (!closed.get()) onUpdate("schedule") } }
     }
+
+    private fun savedTable(rv: String, dan: String): JSONObject? =
+        prefs.all.asSequence()
+            .filter { (key, _) -> key.startsWith("tt2|") && key.endsWith("|$rv|$dan") }
+            .mapNotNull { (_, value) -> runCatching { JSONObject(value as String) }.getOrNull() }
+            .filter { (it.optJSONObject("lines")?.length() ?: 0) > 0 && it.optJSONArray("options") != null }
+            .maxByOrNull { it.optLong("fetched") }
 
     private fun restoreTimetables() {
         for (rv in listOf("rvg", "rvp")) for (dan in listOf("R", "S", "N", "P")) {
-            val keys =
-                prefs.all.keys.filter { it.startsWith("tt2|") && it.endsWith("|$rv|$dan") }.sorted()
-            val latest = keys.lastOrNull() ?: continue
-            prefs.getString(latest, null)?.let {
-                try {
-                    engine.table(JSONObject(it))
-                } catch (_: Exception) {}
-            }
+            val latest = savedTable(rv, dan) ?: continue
+            runCatching { RustCore.nativeSetTimetable(engine, latest.toString()) }
         }
     }
 }

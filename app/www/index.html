@@ -97,7 +97,11 @@
 
   <section class="screen" id="screen-lines">
     <div class="search-wrap">
-      <input type="search" id="lineSearch" data-i18n-placeholder="search.placeholder" placeholder="Номер или район, например 14 или Liman" autocomplete="off">
+      <div class="seg" id="searchMode">
+        <button class="on" aria-pressed="true" data-i18n="title.lines">Маршруты</button>
+        <button aria-pressed="false" data-i18n="title.stops">Остановки</button>
+      </div>
+      <input type="search" id="lineSearch" data-i18n-aria-label="search.placeholder" data-i18n-placeholder="search.placeholder" placeholder="Номер или район, например 14 или Liman" autocomplete="off">
     </div>
     <div class="scroll" id="linesList"></div>
   </section>

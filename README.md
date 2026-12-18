@@ -1,14 +1,12 @@
 # NSmart Bus · Trecker NS
 
-**Внимание! Используете версию 2.1! Вреся 2.2 плохо сделана, у автора пока нет времени её доработать. В ближайшем будущем обязательно сделаю!**
-
 **Novi Sad buses on a map: GPS positions, stop arrivals, and timetables in one Android app.**
 
 This repository is a fork of Paul’s [katurov/NSBusTablica](https://github.com/katurov/NSBusTablica), extended with the Trecker NS Android app. The original project’s history, server, and firmware are preserved. Its original documentation is available in [UPSTREAM.md](UPSTREAM.md); the app is located in [`app/`](app/).
 
 Trecker NS helps you see where a bus is, choose a route, and find out when transport will arrive at your stop. The app uses NSmart data and the official GSP Novi Sad timetable. The interface is available in Russian and English, while route and stop names are preserved from their sources.
 
-[**Download APK 2.1**](https://github.com/IlyaTechart/NSmart-Bus/releases/download/v2.1/Trecker.apk) · [All releases](https://github.com/IlyaTechart/NSmart-Bus/releases)
+[**Download APK 2.2.1**](https://github.com/IlyaTechart/NSmart-Bus/releases/download/v2.2.1/Trecker.apk) · [All releases](https://github.com/IlyaTechart/NSmart-Bus/releases)
 
 ![Map, side menu and route list in Trecker NS 2.1](docs/images/android-2.1.png)
 
@@ -26,8 +24,7 @@ Trecker NS helps you see where a bus is, choose a route, and find out when trans
 - A stop list with search by name, code, or line, so arrivals are available without using the map.
 - Offline access to the last correctly saved timetable, with its saved date and a clear warning that it may be outdated.
 - Localized loading, empty, cached, and error states, with retry actions that preserve the conservative request limits.
-- Accessible names and states for controls, 48dp touch targets, non-color status cues, and layouts that support 200% font scaling.
-- Restoration of the selected route, filters, search, timetable, and stop context after interruptions and system recreation.
+- The GPS-only filter and the expanded or collapsed map panel are remembered across launches.
 - Close the stop panel with its close button or Android Back.
 - Caching of the stop catalog, discovered routes, and timetables.
 
@@ -53,7 +50,7 @@ The timetable shows **departure from the terminal**, not a promised arrival time
 
 ### Conservative NSmart polling
 
-Since version 1.9, startup is faster: the first GPS request to a major stop in the visible area is sent before the basemap is initialized, and data is displayed as soon as the response arrives. The app schedules a stale catalog refresh after startup polling begins. Initial stops are selected to cover different local lines. Saved rate limits and error backoff periods are also respected during startup.
+Startup polling prioritizes major stops in the visible area. The app schedules a stale catalog refresh after startup polling begins. Initial stops are selected to cover different local lines. Saved rate limits and error backoff periods are also respected during startup.
 
 Since version 1.8, a shared limit of **20 network requests in any 60 seconds** applies. The current adaptive delay between requests is **10–15 seconds with random jitter**, with only one request in flight. It is shared by the map, manual refresh, the stop panel, and catalog downloads; moving the map does not reset it. Budget history and backoff periods are saved locally across app restarts.
 
@@ -69,15 +66,14 @@ Road snapping covers Novi Sad and nearby areas. It uses the stop sequence and th
 
 ## Development
 
-Trecker NS 2.2 uses Kotlin, Android Views and MapLibre Native. The Android app handles NSmart polling, cached GSP timetables, road routing and vehicle prediction locally. Open `app/native` in Android Studio to build and run it. The release uses the existing application ID and SharedPreferences so the 2.1 catalogue, routes, request limits, timetable cache, language and category settings carry over.
+Trecker NS 2.2.1 runs the 2.1 interface in Android WebView. Leaflet and MapLibre GL JS render the map. Kotlin connects the bundled screens to the Rust transit engine via JNI. The application ID and SharedPreferences keys are shared with 2.1 and 2.2.
 
 ```text
 app/
   native/               Android Studio project and Gradle 8.9 wrapper
-  native/app/src/main/transitData/   Bundled catalogue, routes, road graph, map style and Manrope
-  native/app/src/androidTest/        Transit regression tests on Android
-  www/                  Browser preview and source data
-  rust/                 Historical 2.1 engine and reference tests
+  android/src/          Android WebView activity
+  www/                  Shared screens, map libraries and source data
+  rust/                 Android transit engine and regression tests
   tools/                NSmart/GSP fixtures and data preparation
   build.ps1             Windows release packaging and certificate verification
 ```
@@ -99,15 +95,17 @@ Review each generated artifact before continuing. Use `/skill:speckit-clarify` b
 
 ### Build and test
 
-With JDK 17 and Android SDK 34 installed, run the following from `app/native`. The instrumentation tests run on a connected device or emulator and use the saved NSmart and GSP fixtures.
+From the repository root, prepare the data before running Rust tests. The browser tests require Chrome and the local preview server running in a separate terminal (`npm --prefix app start`).
 
 ```powershell
-.\gradlew.bat assembleDebug
-.\gradlew.bat lintDebug
-.\gradlew.bat connectedDebugAndroidTest
+npm --prefix app ci
+node app/tools/prepare-native.cjs
+cargo test --manifest-path app/rust/Cargo.toml --locked
+npm --prefix app test
+npm --prefix app run test:ui
 ```
 
-When updating the reference data under `app/www/data`, regenerate the checked-in Android JSON files with `node app/tools/prepare-native.cjs`. The Android build consumes these assets directly.
+Android builds require JDK 17, SDK 34, NDK 27.2.12479018, Node.js, cargo-ndk and the aarch64-linux-android, armv7-linux-androideabi and x86_64-linux-android Rust targets. The release script regenerates the bundled WebView files and JNI libraries before Gradle runs.
 
 For a signed release on Windows, set `TRECKER_TOOLS` to the directory containing `jdk`, `sdk` (with build-tools 34.0.0) and `gradle-8.9`. An existing Gradle installation can also be supplied through `GRADLE_HOME`.
 

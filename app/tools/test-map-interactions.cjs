@@ -60,8 +60,12 @@ const fs = require('fs'), path = require('path'), assert = require('assert');
     await page.waitForTimeout(2100);
     assert(await page.evaluate(() => oldClusterIcon === document.querySelector('.vehicle-cluster')), 'Stationary clusters keep the same DOM');
     await page.screenshot({ path: path.resolve(__dirname, '../../cluster-preview.png') });
-    await cluster.click(); await page.waitForTimeout(800);
-    await cluster.click(); await page.waitForTimeout(600);
+    await cluster.click();
+    await page.waitForFunction(() => testMap.getZoom() === 17 && !testMap._animatingZoom);
+    await page.waitForTimeout(400); // Allow the marker cluster's 350 ms zoom guard to finish.
+    await cluster.click();
+    await page.waitForFunction(() => document.querySelectorAll('.vehicle').length === 5);
+    await page.waitForTimeout(400);
     assert.equal(await page.locator('.vehicle').count(),5,'Overlapping buses fan out');
     const before = await page.locator('.vehicle-hit').evaluateAll(es => es.map(e => e.style.transform));
     await page.waitForTimeout(2100);

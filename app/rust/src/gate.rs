@@ -1,7 +1,10 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-pub const MIN_MS: i64 = 3_000;
+use std::hash::{BuildHasher, RandomState};
+
+pub const MIN_MS: i64 = 10_000;
+pub const MAX_MS: i64 = 15_000;
 pub const MAX_REQUESTS: usize = 20;
 pub const WINDOW_MS: i64 = 60_000;
 
@@ -9,6 +12,8 @@ pub const WINDOW_MS: i64 = 60_000;
 pub struct Gate {
     #[serde(default)]
     pub starts: Vec<i64>,
+    #[serde(default)]
+    spacing_ms: i64,
     #[serde(default)]
     pub blocked_until: i64,
     #[serde(default)]
@@ -30,7 +35,10 @@ impl Gate {
             .into_iter()
             .rev()
             .collect();
-        let spacing = self.starts.last().map_or(0, |last| last + MIN_MS);
+        let spacing = self
+            .starts
+            .last()
+            .map_or(0, |last| last + self.spacing_ms.clamp(MIN_MS, MAX_MS));
         let window = if self.starts.len() >= MAX_REQUESTS {
             self.starts[0] + WINDOW_MS
         } else {
@@ -45,6 +53,8 @@ impl Gate {
             return json!({"allowed": false, "waitMs": ready - now, "retryAt": self.blocked_until.max(ready)});
         }
         self.starts.push(now);
+        let jitter = RandomState::new().hash_one(now) % (MAX_MS - MIN_MS + 1) as u64;
+        self.spacing_ms = MIN_MS + jitter as i64;
         json!({"allowed": true, "waitMs": 0, "retryAt": 0})
     }
 
@@ -80,11 +90,14 @@ mod tests {
     fn enforces_spacing_and_rolling_limit() {
         let mut gate = Gate::default();
         assert_eq!(gate.begin(0)["allowed"], true);
-        assert_eq!(gate.begin(100)["waitMs"], 2900);
-        for i in 1..20 {
-            assert_eq!(gate.begin(i * 3000)["allowed"], true);
-        }
-        assert_eq!(gate.begin(57_001)["waitMs"], 2999);
+        let next = gate.ready_at(100);
+        assert!((MIN_MS..=MAX_MS).contains(&next));
+        let mut gate: Gate = serde_json::from_value(json!(gate)).unwrap();
+        assert_eq!(gate.begin(next - 1)["waitMs"], 1);
+        assert_eq!(gate.begin(next)["allowed"], true);
+
+        gate.starts = (0..20).map(|i| i * 1000).collect();
+        assert_eq!(gate.begin(59_999)["waitMs"], 1);
         assert_eq!(gate.begin(60_000)["allowed"], true);
     }
 

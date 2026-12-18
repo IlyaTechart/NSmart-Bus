@@ -15,7 +15,7 @@
   const markers = {};
   let stopLoading = false, stopAt = 0;
   let sheetStop = null, sheetResult = null, ttState = { rv: 'rvg', dan: null, base: null };
-  let gpsOnly = false;
+  let gpsOnly = T.store.get('gpsOnly', false) === true;
   let selectedVehicle = null, selectedRouteRef = null, selectedRouteApproximate = false;
   let zooming = false, clusterAnimating = false, spiderfied = false, panelCollapsed = false;
   const BUS_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="3" width="14" height="15" rx="4"/><path d="M5 10h14M8 21v-3M16 21v-3M8 14h1M15 14h1"/></svg>';
@@ -431,7 +431,7 @@
     let html = '';
     if (res.error) html += '<div class="err-box">' + tr(res.error.retryAt ? 'arrivals.paused' : 'arrivals.error', { time: res.error.retryAt ? T.hhmm(res.error.retryAt) : '' }) + '</div>';
     const list = res.list.filter(function (a) { return !M.focus || a.base === M.focus; });
-    if (!list.length) html += '<div class="empty">' + tr('arrivals.empty') + '</div>';
+    if (!list.length && !res.error) html += '<div class="empty">' + tr('arrivals.empty') + '</div>';
     list.slice(0, 30).forEach(function (a) {
       const min = Math.floor(a.eta / 60);
       const eta = a.eta < 60 ? tr('time.now') : tr('time.minutesShort', { minutes: min });
@@ -442,6 +442,10 @@
         '<div class="arr-eta">' + eta + '<small>' + T.hhmm(res.at + a.eta * 1000) + '</small></div></div>';
     });
     body.innerHTML = html;
+    if (res.error && !list.length) {
+      renderStopHeading(sheetStop);
+      return;
+    }
     $('#sheetSub').textContent = res.error ? tr(res.error.retryAt ? 'arrivals.updatePaused' : 'arrivals.availableEstimate', { time: res.error.retryAt ? T.hhmm(res.error.retryAt) : '' })
       : tr('arrivals.dataRefresh', { time: T.hhmm(res.dataAt || res.at) });
   }
@@ -470,8 +474,28 @@
   }
 
   // ---------------- lines screen ----------------
+  let searchingStops = false;
+  const queries = ['', ''];
+  function renderStops(q) {
+    const ids = Object.keys(M.stations).filter(function (id) {
+      const s = M.stations[id];
+      return !q || (s.n || '').toLowerCase().includes(q) || String(s.c || '').toLowerCase().includes(q) ||
+        (s.l || []).some(line => String(line).toLowerCase() === q);
+    }).sort((a, b) => (M.stations[a].n || '').localeCompare(M.stations[b].n || ''));
+    const rows = ids.map(function (id) {
+      const s = M.stations[id];
+      return '<button class="line-card" data-stop="' + esc(id) + '">' +
+        '<span class="line-num stop-code">' + esc(s.c || '•') + '</span>' +
+        '<span class="line-text"><div class="line-name">' + esc(s.n || id) + '</div>' +
+        '<div class="line-meta">' + esc((s.l || []).join(' · ')) + '</div></span></button>';
+    });
+    $('#linesList').innerHTML = rows.length ? '<div class="line-grid">' + rows.join('') + '</div>' :
+      '<div class="empty">' + tr('lines.empty') + '</div>';
+  }
   function renderLines() {
+    $('#barTitle').textContent = tr(searchingStops ? 'title.stops' : 'title.lines');
     const q = ($('#lineSearch').value || '').trim().toLowerCase();
+    if (searchingStops) return renderStops(q);
     const counts = {};
     M.snapshot(Date.now()).forEach(function (it) { if (it.kind !== 'sched') counts[it.base] = (counts[it.base] || 0) + 1; });
     const all = M.lineList().filter(function (l) {
@@ -502,7 +526,14 @@
   // ---------------- timetable screen ----------------
   function todayType() { return M.dayTypeFor(T.isoDay(T.bg(Date.now()))); }
 
+  let timetableRequest = 0;
+  function savedNotice(tbl) {
+    if (!tbl.stale) return '';
+    const date = new Date(tbl.fetched).toLocaleString(T.i18n.locale());
+    return '<div class="err-box" role="status">' + esc(tr('timetable.saved', { date })) + '</div>';
+  }
   async function renderTimetable(force) {
+    const request = ++timetableRequest;
     const body = $('#ttBody');
     if (!ttState.dan) ttState.dan = todayType();
     const sel = $('#ttDay');
@@ -512,17 +543,18 @@
     document.querySelectorAll('#ttRv button').forEach(function (b) { b.classList.toggle('on', b.dataset.rv === ttState.rv); });
     body.innerHTML = '<div class="empty">' + tr('timetable.loading') + '</div>';
     let tbl;
-    const want = ttState.rv + '|' + ttState.dan;
+    const current = () => ui.screen === 'timetable' && request === timetableRequest;
     try { tbl = await M.ensureTables(ttState.rv, ttState.dan, force); } catch (e) {
+      if (!current()) return;
       body.innerHTML = '<div class="err-box">' + esc(tr('timetable.loadFailed', { error: e.message || e })) +
         '</div><button class="btn" id="ttRetry">' + tr('retry') + '</button>';
       $('#ttRetry').onclick = function () { renderTimetable(true); };
       return;
     }
-    if (ui.screen !== 'timetable' || want !== ttState.rv + '|' + ttState.dan) return;
+    if (!current()) return;
     if (ttState.base && tbl.lines[ttState.base]) return renderLineTable(tbl);
     ttState.base = null;
-    let html = '<div class="tt-note">' + esc(tr('timetable.official', { date: tbl.vaziod })) + '</div><div class="line-grid">';
+    let html = savedNotice(tbl) + '<div class="tt-note">' + esc(tr('timetable.official', { date: tbl.vaziod })) + '</div><div class="line-grid">';
     tbl.options.forEach(function (o) {
       const b = o.value.replace(/[.*]+$/, '');
       const has = !!tbl.lines[b];
@@ -546,7 +578,7 @@
     const isToday = ttState.dan === todayType();
     const now = T.bg(Date.now());
     const nowMin = now.hh * 60 + now.mm;
-    let html = '<button class="tt-back" id="ttBack">' + tr('timetable.allLines') + '</button>' +
+    let html = savedNotice(tbl) + '<button class="tt-back" id="ttBack">' + tr('timetable.allLines') + '</button>' +
       '<div class="tt-head"><span class="line-num' + (ttState.rv === 'rvg' ? '' : ' sub') + '">' + esc(ttState.base) + '</span>' +
       '<div class="tt-title">' + esc(t.title.replace(/^\S+\s*/, '')) + '</div></div>' +
       '<div class="tt-actions"><button class="btn" id="ttMap">' + tr('timetable.showMap') + '</button></div>';
@@ -605,6 +637,7 @@
     }
     function settle(collapsed) {
       panelCollapsed = collapsed;
+      T.store.set('panelCollapsed', collapsed);
       card.classList.toggle('collapsed', collapsed);
       toggle.setAttribute('aria-expanded', String(!collapsed));
       toggle.setAttribute('aria-label', tr(collapsed ? 'panel.expand' : 'panel.collapse'));
@@ -638,7 +671,7 @@
     }
     card.addEventListener('pointerup', finish); card.addEventListener('pointercancel', finish);
     new ResizeObserver(measure).observe(card);
-    settle(false);
+    settle(T.store.get('panelCollapsed', false) === true);
   }
   function wireStopSheet() {
     const sheet = $('#sheet'), body = $('#sheetBody');
@@ -751,11 +784,16 @@
       if (M.focus) { ttState.base = M.focus; ttState.rv = M.isCity(M.focus) ? 'rvg' : 'rvp'; show('timetable'); }
       else show('lines');
     };
+    function renderGpsFilter(on) {
+      $('#filterAll').classList.toggle('on', !on); $('#filterGps').classList.toggle('on', on);
+      $('#filterAll').setAttribute('aria-pressed', String(!on)); $('#filterGps').setAttribute('aria-pressed', String(on));
+    }
+    renderGpsFilter(gpsOnly);
     function setGpsFilter(on) {
       busLayer.unspiderfy(); spiderfied = false;
       gpsOnly = on;
-      $('#filterAll').classList.toggle('on', !on); $('#filterGps').classList.toggle('on', on);
-      $('#filterAll').setAttribute('aria-pressed', String(!on)); $('#filterGps').setAttribute('aria-pressed', String(on));
+      T.store.set('gpsOnly', on);
+      renderGpsFilter(on);
       tick();
     }
     $('#filterAll').onclick = function () { setGpsFilter(false); };
@@ -763,8 +801,46 @@
     $('#overviewBtn').onclick = function () { map.setView(CENTER, 14); };
     $('#sheetClose').onclick = closeSheet;
     $('#sheetRefresh').onclick = function () { if (sheetStop && !stopLoading) loadStop(sheetStop); };
-    $('#lineSearch').oninput = renderLines;
+    const search = $('#lineSearch');
+    const modes = document.querySelectorAll('#searchMode button');
+    modes.forEach(function (button, index) {
+      button.onclick = function () {
+        queries[Number(searchingStops)] = search.value;
+        searchingStops = index === 1;
+        modes.forEach(function (item) {
+          item.classList.toggle('on', item === button);
+          item.setAttribute('aria-pressed', String(item === button));
+        });
+        search.value = queries[index];
+        const key = searchingStops ? 'search.stop' : 'search.placeholder';
+        search.dataset.i18nPlaceholder = search.dataset.i18nAriaLabel = key;
+        search.placeholder = tr(key);
+        search.setAttribute('aria-label', tr(key));
+        search.oninput();
+      };
+    });
+    search.oninput = function () { renderLines(); $('#linesList').scrollTop = 0; };
     $('#linesList').onclick = function (e) {
+      const stop = e.target.closest('[data-stop]');
+      if (stop) {
+        const uid = stop.dataset.stop, station = M.stations[uid];
+        show('map');
+        if (M.focus) setFocus(null);
+        else if (selectedVehicle) clearVehicleSelection();
+        if (station.la != null && station.lo != null) {
+          // Place the stop between the filters and the expanded arrivals sheet.
+          map.invalidateSize();
+          const height = map.getSize().y;
+          const top = $('.map-top').offsetTop + $('.map-top').offsetHeight;
+          const sheetHeight = parseFloat(getComputedStyle($('#sheet')).maxHeight);
+          const y = Math.max(top + 18, (height - sheetHeight + top) / 2);
+          const point = map.project([station.la, station.lo], 17);
+          point.y += height / 2 - y;
+          map.setView(map.unproject(point, 17), 17, { animate: false });
+        }
+        openStop(uid);
+        return;
+      }
       const c = e.target.closest('[data-base]');
       if (!c) return;
       show('map');
